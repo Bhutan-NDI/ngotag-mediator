@@ -19,6 +19,105 @@ index 689b024..656a3b5 100644
              });
              return;
          }
+diff --git a/node_modules/@credo-ts/core/build/modules/connections/repository/ConnectionRepository.js b/node_modules/@credo-ts/core/build/modules/connections/repository/ConnectionRepository.js
+index 70f5d72..93e29af 100644
+--- a/node_modules/@credo-ts/core/build/modules/connections/repository/ConnectionRepository.js
++++ b/node_modules/@credo-ts/core/build/modules/connections/repository/ConnectionRepository.js
+@@ -23,16 +23,13 @@ let ConnectionRepository = class ConnectionRepository extends Repository_1.Repos
+         super(ConnectionRecord_1.ConnectionRecord, storageService, eventEmitter);
+     }
+     async findByDids(agentContext, { ourDid, theirDid }) {
+-        return this.findSingleByQuery(agentContext, {
+-            $or: [
+-                {
+-                    did: ourDid,
+-                    theirDid,
+-                },
++        // The current dids match for almost every message, so rotated dids are only looked up when they do not.
++        // Not one $or query: Postgres can only answer that by reading every record in the wallet.
++        return ((await this.findSingleByQuery(agentContext, { did: ourDid, theirDid })) ??
++            (await this.findSingleByAnyQuery(agentContext, [
+                 { did: ourDid, previousTheirDids: [theirDid] },
+                 { previousDids: [ourDid], theirDid },
+-            ],
+-        });
++            ])));
+     }
+     getByThreadId(agentContext, threadId) {
+         return this.getSingleByQuery(agentContext, { threadId });
+diff --git a/node_modules/@credo-ts/core/build/modules/connections/services/helpers.js b/node_modules/@credo-ts/core/build/modules/connections/services/helpers.js
+index 7fd37d2..4052f70 100644
+--- a/node_modules/@credo-ts/core/build/modules/connections/services/helpers.js
++++ b/node_modules/@credo-ts/core/build/modules/connections/services/helpers.js
+@@ -117,14 +117,12 @@ exports.getDidDocumentForCreatedDid = getDidDocumentForCreatedDid;
+ async function assertNoCreatedDidExistsForKeys(agentContext, recipientKeys) {
+     const didRepository = agentContext.dependencyManager.resolve(dids_1.DidRepository);
+     const recipientKeyFingerprints = recipientKeys.map((key) => key.fingerprint);
+-    const didsForServices = await didRepository.findByQuery(agentContext, {
++    // Query for each key individually, not one did document containing exactly the same keys
++    // as the did document we are trying to create
++    const didsForServices = await didRepository.findByAnyQuery(agentContext, recipientKeyFingerprints.map((fingerprint) => ({
+         role: dids_1.DidDocumentRole.Created,
+-        // We want an $or query so we query for each key individually, not one did document
+-        // containing exactly the same keys as the did document we are trying to create
+-        $or: recipientKeyFingerprints.map((fingerprint) => ({
+-            recipientKeyFingerprints: [fingerprint],
+-        })),
+-    });
++        recipientKeyFingerprints: [fingerprint],
++    })));
+     if (didsForServices.length > 0) {
+         const allDidRecipientKeys = didsForServices.flatMap((did) => { var _a; return (_a = did.getTags().recipientKeyFingerprints) !== null && _a !== void 0 ? _a : []; });
+         const matchingFingerprints = allDidRecipientKeys.filter((f) => recipientKeyFingerprints.includes(f));
+diff --git a/node_modules/@credo-ts/core/build/modules/dids/repository/DidRepository.js b/node_modules/@credo-ts/core/build/modules/dids/repository/DidRepository.js
+index 944325a..fc091a0 100644
+--- a/node_modules/@credo-ts/core/build/modules/dids/repository/DidRepository.js
++++ b/node_modules/@credo-ts/core/build/modules/dids/repository/DidRepository.js
+@@ -47,26 +47,30 @@ let DidRepository = class DidRepository extends Repository_1.Repository {
+         return this.findByQuery(agentContext, { recipientKeyFingerprints: [recipientKey.fingerprint] });
+     }
+     findAllByDid(agentContext, did) {
+-        return this.findByQuery(agentContext, { $or: [{ alternativeDids: [did] }, { did }] });
++        return this.findByAnyQuery(agentContext, [{ alternativeDids: [did] }, { did }]);
+     }
+     findReceivedDid(agentContext, receivedDid) {
+-        return this.findSingleByQuery(agentContext, {
+-            $or: [{ alternativeDids: [receivedDid] }, { did: receivedDid }],
+-            role: DidDocumentRole_1.DidDocumentRole.Received,
+-        });
++        const role = DidDocumentRole_1.DidDocumentRole.Received;
++        return this.findSingleByAnyQuery(agentContext, [
++            { alternativeDids: [receivedDid], role },
++            { did: receivedDid, role },
++        ]);
+     }
+     findCreatedDid(agentContext, createdDid) {
+-        return this.findSingleByQuery(agentContext, {
+-            $or: [{ alternativeDids: [createdDid] }, { did: createdDid }],
+-            role: DidDocumentRole_1.DidDocumentRole.Created,
+-        });
++        const role = DidDocumentRole_1.DidDocumentRole.Created;
++        return this.findSingleByAnyQuery(agentContext, [
++            { alternativeDids: [createdDid], role },
++            { did: createdDid, role },
++        ]);
+     }
+     getCreatedDids(agentContext, { method, did }) {
+-        return this.findByQuery(agentContext, {
+-            role: DidDocumentRole_1.DidDocumentRole.Created,
+-            method,
+-            $or: did ? [{ alternativeDids: [did] }, { did }] : undefined,
+-        });
++        const query = { role: DidDocumentRole_1.DidDocumentRole.Created, method };
++        if (!did)
++            return this.findByQuery(agentContext, query);
++        return this.findByAnyQuery(agentContext, [
++            { ...query, alternativeDids: [did] },
++            { ...query, did },
++        ]);
+     }
+     async storeCreatedDid(agentContext, { did, didDocument, tags }) {
+         const didRecord = new DidRecord_1.DidRecord({
 diff --git a/node_modules/@credo-ts/core/build/modules/message-pickup/storage/MessagePickupRepositoryOptions.d.ts b/node_modules/@credo-ts/core/build/modules/message-pickup/storage/MessagePickupRepositoryOptions.d.ts
 index decb61a..b0c4342 100644
 --- a/node_modules/@credo-ts/core/build/modules/message-pickup/storage/MessagePickupRepositoryOptions.d.ts
@@ -43,3 +142,35 @@ index 6818a3b..6474136 100644
                  });
          }
      }
+diff --git a/node_modules/@credo-ts/core/build/storage/Repository.js b/node_modules/@credo-ts/core/build/storage/Repository.js
+index 2041e62..ac8b9f4 100644
+--- a/node_modules/@credo-ts/core/build/storage/Repository.js
++++ b/node_modules/@credo-ts/core/build/storage/Repository.js
+@@ -84,6 +84,27 @@ class Repository {
+     async findByQuery(agentContext, query) {
+         return this.storageService.findByQuery(agentContext, this.recordClass, query);
+     }
++    /**
++     * Same result as findByQuery with { $or: queries }, but one query per alternative. Askar puts $or in a
++     * single WHERE ... OR ..., which Postgres can only answer by reading every record in the wallet.
++     */
++    async findByAnyQuery(agentContext, queries) {
++        const records = new Map();
++        for (const query of queries) {
++            for (const record of await this.findByQuery(agentContext, query))
++                records.set(record.id, record);
++        }
++        return [...records.values()];
++    }
++    async findSingleByAnyQuery(agentContext, queries) {
++        const records = await this.findByAnyQuery(agentContext, queries);
++        if (records.length > 1) {
++            throw new error_1.RecordDuplicateError(`Multiple records found for given query '${JSON.stringify({ $or: queries })}'`, {
++                recordType: this.recordClass.type,
++            });
++        }
++        return records.length < 1 ? null : records[0];
++    }
+     /**
+      * Find a single record by query. Returns null if not found.
+      * @param query the query
